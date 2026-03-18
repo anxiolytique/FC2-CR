@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Cloud Radar</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #0d1117;
+            color: #c9d1d9;
+            font-family: system-ui, -apple-system, sans-serif;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 1rem;
+        }
+        h1 { font-size: 1.25rem; margin-bottom: 0.5rem; font-weight: 600; }
+        .radar-container {
+            aspect-ratio: 1;
+            background: #1a1a1a;
+            border: 2px solid #30363d;
+            border-radius: 8px;
+            position: relative;
+            overflow: hidden;
+        }
+        .radar-canvas { width: 100%; height: 100%; display: block; }
+        .info { margin-top: 0.75rem; font-size: 0.875rem; color: #8b949e; text-align: center; }
+        .status { margin-top: 0.25rem; font-weight: 500; }
+        .status.live { color: #3fb950; }
+        .status.stale { color: #f85149; }
+        .legend { margin-top: 0.5rem; font-size: 0.75rem; display: flex; gap: 1rem; justify-content: center; }
+        .legend span { display: flex; align-items: center; gap: 0.25rem; }
+        .legend .dot { width: 6px; height: 6px; border-radius: 50%; }
+        .config { margin-top: 1rem; padding: 0.75rem; background: #161b22; border-radius: 6px; font-size: 0.8rem; max-width: 400px; }
+        .config summary { cursor: pointer; font-weight: 500; margin-bottom: 0.5rem; }
+        .config-row { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem; }
+        .config-row label { min-width: 100px; }
+        .config-row input[type="number"] { width: 4rem; padding: 0.2rem 0.4rem; background: #0d1117; border: 1px solid #30363d; border-radius: 4px; color: inherit; }
+        .config-row input[type="color"] { width: 2rem; height: 1.5rem; padding: 2px; cursor: pointer; background: #0d1117; border: 1px solid #30363d; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <h1 id="greeting">Hello, Player</h1>
+    <div class="radar-container" id="radar-container">
+        <canvas id="radar" class="radar-canvas"></canvas>
+    </div>
+    <div class="info">
+        <div id="map-name">Map: --</div>
+        <div id="bomb-status"></div>
+        <div id="status" class="status">Connecting...</div>
+        <div class="legend">
+            <span><span class="dot" style="background:#f85149"></span> T</span>
+            <span><span class="dot" style="background:#58a6ff"></span> CT</span>
+            <span><span class="dot" id="legend-bomb" style="background:#f0883e"></span> Bomb</span>
+            <span><span class="dot" style="background:#fff;border:1px solid #30363d"></span> You</span>
+        </div>
+        <details class="config">
+            <summary>Settings</summary>
+            <div class="config-row">
+                <label>Canvas size</label>
+                <input type="number" id="cfg-canvas_size" min="200" max="800" value="400" />
+            </div>
+            <div class="config-row">
+                <label>Dot size</label>
+                <input type="number" id="cfg-dot_size" min="2" max="12" value="4" />
+            </div>
+            <div class="config-row">
+                <label>Dot size (you)</label>
+                <input type="number" id="cfg-dot_size_active" min="2" max="12" value="5" />
+            </div>
+            <div class="config-row">
+                <label>Color T</label>
+                <input type="color" id="cfg-color_t" value="#f85149" />
+            </div>
+            <div class="config-row">
+                <label>Color CT</label>
+                <input type="color" id="cfg-color_ct" value="#58a6ff" />
+            </div>
+            <div class="config-row">
+                <label>Color Bomb</label>
+                <input type="color" id="cfg-color_bomb" value="#f0883e" />
+            </div>
+        </details>
+    </div>
+    <script>
+        const pathMatch = window.location.pathname.match(/\/radar\/([^/]+)/);
+        const radarPath = pathMatch ? pathMatch[1] : '';
+        const baseUrl = '{{BASE_URL}}' || window.location.origin;
+        const dataUrl = baseUrl + '/api/radar/' + radarPath + '/data';
+        const mapsUrl = baseUrl + '/maps/';
+        const canvas = document.getElementById('radar');
+        const ctx = canvas.getContext('2d');
+        let lastData = null;
+        let lastFetch = 0;
+        let mapImage = null;
+        let mapImageLoaded = false;
+        let bombCountdownStart = null;
+        let bombCountdownInitial = null;
+        let defuseCountdownStart = null;
+        let defuseCountdownInitial = null;
+
+        function getConfig() {
+            const params = new URLSearchParams(window.location.search);
+            const fromInput = (id, def) => {
+                const el = document.getElementById(id);
+                return el ? el.value : def;
+            };
+            return {
+                canvas_size: parseInt(params.get('canvas_size') || fromInput('cfg-canvas_size', 400), 10),
+                dot_size: parseInt(params.get('dot_size') || fromInput('cfg-dot_size', 4), 10),
+                dot_size_active: parseInt(params.get('dot_size_active') || fromInput('cfg-dot_size_active', 5), 10),
+                color_t: params.get('color_t') || fromInput('cfg-color_t', '#f85149'),
+                color_ct: params.get('color_ct') || fromInput('cfg-color_ct', '#58a6ff'),
+                color_bomb: params.get('color_bomb') || fromInput('cfg-color_bomb', '#f0883e'),
+            };
+        }
+
+        function initConfigFromUrl() {
+            const params = new URLSearchParams(window.location.search);
+            const set = (id, val) => { const el = document.getElementById(id); if (el && val) el.value = val; };
+            const setColor = (id, val) => { if (!val) return; if (!val.startsWith('#')) val = '#' + val; set(id, val); };
+            set('cfg-canvas_size', params.get('canvas_size'));
+            set('cfg-dot_size', params.get('dot_size'));
+            set('cfg-dot_size_active', params.get('dot_size_active'));
+            setColor('cfg-color_t', params.get('color_t'));
+            setColor('cfg-color_ct', params.get('color_ct'));
+        }
+
+        function bindConfigInputs() {
+            ['cfg-canvas_size', 'cfg-dot_size', 'cfg-dot_size_active', 'cfg-color_t', 'cfg-color_ct', 'cfg-color_bomb'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.addEventListener('input', () => { resize(); });
+            });
+        }
+
+        let TEAM_COLORS = { 2: '#f85149', 3: '#58a6ff' };
+
+        // From cs2maps meta.json5: resolution (units/pixel of 1024px radar), offset (world origin from bottom-left)
+        // Formula: radar_px = (world_x + offset.x) / resolution, radar_py = 1024 - (world_y + offset.y) / resolution
+        const RADAR_META = {
+            ar_baggage: { resolution: 2.539, offset: { x: 1316, y: 1312 } },
+            ar_pool_day: { resolution: 2.125, offset: { x: 1088, y: 576 } },
+            ar_shoots: { resolution: 2.688, offset: { x: 1368, y: 800 } },
+            ar_shoots_night: { resolution: 2.688, offset: { x: 1368, y: 800 } },
+            cs_agency: { resolution: 4.18, offset: { x: 2597.7368, y: 2200.95 } },
+            cs_italy: { resolution: 4.6, offset: { x: 2647, y: 2118 } },
+            cs_office: { resolution: 4.1, offset: { x: 1838, y: 2340 } },
+            de_ancient: { resolution: 4.26, offset: { x: 2590, y: 2520 } },
+            de_ancient_night: { resolution: 4.26, offset: { x: 2590, y: 2520 } },
+            de_anubis: { resolution: 5.25, offset: { x: 2830, y: 2030 } },
+            de_assembly: { resolution: 2.84, offset: { x: -1628, y: -1604 } },
+            de_basalt: { resolution: 4.37, offset: { x: 2345.6, y: 2083.08 } },
+            de_brewery: { resolution: 4.364, offset: { x: 4122.4, y: 74.3 } },
+            de_cache: { resolution: 5.54, offset: { x: 2020, y: 2390 } },
+            de_dogtown: { resolution: 4.064, offset: { x: 1741, y: 866.4 } },
+            de_dust2: { resolution: 4.4, offset: { x: 2470, y: 1255 } },
+            de_edin: { resolution: 4.8037, offset: { x: 383.3, y: 498.775 } },
+            de_grail: { resolution: 4.35, offset: { x: 4395.9, y: 251.89 } },
+            de_inferno: { resolution: 4.91, offset: { x: 2090, y: 1150 } },
+            de_jura: { resolution: 5, offset: { x: 2126.9, y: 2730.2 } },
+            de_memento: { resolution: 3.972, offset: { x: 2111, y: 1532 } },
+            de_mills: { resolution: 5.15, offset: { x: 4810, y: 5594 } },
+            de_mirage: { resolution: 5.02, offset: { x: 3240, y: 3410 } },
+            de_nuke: { resolution: 6.98, offset: { x: 3290, y: 5990 } },
+            de_overpass: { resolution: 5.18, offset: { x: 4830, y: 3540 } },
+            de_palais: { resolution: 2.8, offset: { x: 1353.24, y: 822.39 } },
+            de_thera: { resolution: 4.87, offset: { x: 85, y: 2730 } },
+            de_train: { resolution: 4.082, offset: { x: 2308, y: 2102 } },
+            de_vertigo: { resolution: 4.96, offset: { x: 3890, y: 3800 } },
+            de_whistle: { resolution: 2.8, offset: { x: 1825.6, y: 1762.38 } },
+        };
+
+        function worldToMap(worldX, worldY, mapName, size) {
+            const meta = RADAR_META[(mapName || '').toLowerCase()];
+            if (!meta) {
+                const [minX, maxX, minY, maxY] = [-2500, 2500, -2500, 2500];
+                const px = ((worldX - minX) / (maxX - minX)) * size;
+                const py = size - ((worldY - minY) / (maxY - minY)) * size;
+                return [px, py];
+            }
+            const { resolution, offset } = meta;
+            const radarPx = (worldX + offset.x) / resolution;
+            const radarPy = 1024 - (worldY + offset.y) / resolution;
+            const px = (radarPx / 1024) * size;
+            const py = (radarPy / 1024) * size;
+            return [px, py];
+        }
+
+        function loadMapImage(mapName) {
+            if (!mapName || mapName === '<empty>') return;
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => { mapImage = img; mapImageLoaded = true; draw(); };
+            img.onerror = () => { mapImage = null; mapImageLoaded = false; draw(); };
+            const safeName = mapName.replace(/[/\\]/g, '_').replace(/[^a-zA-Z0-9_.-]/g, '_');
+            img.src = mapsUrl + safeName + '.png';
+        }
+
+        function buildBombStatus(bomb) {
+            const b = bomb || {};
+            const status = [];
+            if (b.state !== 'planted') {
+                bombCountdownStart = null;
+                bombCountdownInitial = null;
+                defuseCountdownStart = null;
+                defuseCountdownInitial = null;
+            }
+            if (b.state === 'planted') {
+                status.push('Bomb: Planted');
+                if (b.time_to_explode != null && bombCountdownStart === null) {
+                    bombCountdownStart = Date.now();
+                    bombCountdownInitial = b.time_to_explode;
+                }
+                const timeLeft = bombCountdownStart != null && bombCountdownInitial != null
+                    ? Math.max(0, bombCountdownInitial - (Date.now() - bombCountdownStart) / 1000)
+                    : (b.time_to_explode != null ? b.time_to_explode : null);
+                if (timeLeft != null) status.push(timeLeft.toFixed(1) + 's');
+                if (b.is_being_defused && b.defuse_time_remaining != null) {
+                    if (defuseCountdownStart === null) {
+                        defuseCountdownStart = Date.now();
+                        defuseCountdownInitial = b.defuse_time_remaining;
+                    }
+                    const defuseTimeLeft = Math.max(0, defuseCountdownInitial - (Date.now() - defuseCountdownStart) / 1000);
+                    const hasTime = timeLeft != null && timeLeft >= defuseTimeLeft;
+                    status.push(hasTime ? 'time' : 'no time');
+                } else {
+                    defuseCountdownStart = null;
+                    defuseCountdownInitial = null;
+                }
+            } else if (b.state === 'dropped') {
+                status.push('Bomb: Dropped');
+            }
+            return status;
+        }
+
+        function getRadarSize() {
+            const cfg = getConfig();
+            return Math.min(cfg.canvas_size, window.innerWidth - 32);
+        }
+
+        function resize() {
+            const size = getRadarSize();
+            const container = document.getElementById('radar-container');
+            container.style.width = size + 'px';
+            container.style.height = size + 'px';
+            const dpr = window.devicePixelRatio || 1;
+            canvas.width = size * dpr;
+            canvas.height = size * dpr;
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.scale(dpr, dpr);
+            canvas.style.width = size + 'px';
+            canvas.style.height = size + 'px';
+            draw();
+        }
+
+        function draw() {
+            const size = getRadarSize();
+
+            ctx.fillStyle = '#1a1a1a';
+            ctx.fillRect(0, 0, size, size);
+
+            const mapName = lastData?.map || '--';
+
+            if (mapImage && mapImageLoaded) {
+                ctx.drawImage(mapImage, 0, 0, size, size);
+            } else {
+                ctx.fillStyle = '#2d2d2d';
+                ctx.fillRect(0, 0, size, size);
+                ctx.strokeStyle = '#404040';
+                ctx.lineWidth = 1;
+                ctx.strokeRect(0, 0, size, size);
+            }
+
+            const username = lastData?.username || 'Player';
+            document.getElementById('greeting').textContent = 'Hello, ' + username;
+
+            const cfg = getConfig();
+            const legendDots = document.querySelectorAll('.legend .dot');
+            if (legendDots[0]) legendDots[0].style.background = cfg.color_t;
+            if (legendDots[1]) legendDots[1].style.background = cfg.color_ct;
+            const bombDot = document.getElementById('legend-bomb');
+            if (bombDot) bombDot.style.background = cfg.color_bomb;
+
+            if (!lastData || !lastData.players) {
+                document.getElementById('map-name').textContent = 'Map: ' + mapName;
+                const b = lastData?.bomb || {};
+                const bs = buildBombStatus(b);
+                document.getElementById('bomb-status').textContent = bs.join(' · ');
+                const age = Date.now() - lastFetch;
+                document.getElementById('status').textContent = age < 5000 ? 'Live' : 'Stale (' + Math.round(age/1000) + 's ago)';
+                document.getElementById('status').className = 'status ' + (age < 5000 ? 'live' : 'stale');
+                return;
+            }
+
+            const players = lastData.players;
+            const bomb = lastData.bomb || {};
+            TEAM_COLORS = { 2: cfg.color_t, 3: cfg.color_ct };
+            const dotRadius = Math.max(1, cfg.dot_size);
+            const dotRadiusActive = Math.max(1, cfg.dot_size_active);
+
+            if (bomb.pos && (bomb.state === 'planted' || bomb.state === 'dropped')) {
+                let [px, py] = worldToMap(bomb.pos.x, bomb.pos.y, mapName, size);
+                px = Math.max(0, Math.min(size, px));
+                py = Math.max(0, Math.min(size, py));
+                ctx.fillStyle = cfg.color_bomb;
+                ctx.beginPath();
+                ctx.arc(px, py, dotRadius, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = '#fff';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            }
+
+            for (const p of players) {
+                if (!p.position || (p.team !== 2 && p.team !== 3)) continue;
+                let [px, py] = worldToMap(p.position.x, p.position.y, mapName, size);
+                px = Math.max(0, Math.min(size, px));
+                py = Math.max(0, Math.min(size, py));
+
+                ctx.fillStyle = TEAM_COLORS[p.team] || '#8b949e';
+                ctx.beginPath();
+                ctx.arc(px, py, p.active ? dotRadiusActive : dotRadius, 0, Math.PI * 2);
+                ctx.fill();
+                if (p.active) {
+                    ctx.strokeStyle = '#fff';
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                }
+            }
+
+            document.getElementById('map-name').textContent = 'Map: ' + mapName;
+            document.getElementById('bomb-status').textContent = buildBombStatus(bomb).join(' · ');
+            const age = Date.now() - lastFetch;
+            const statusEl = document.getElementById('status');
+            statusEl.textContent = age < 5000 ? 'Live' : 'Stale (' + Math.round(age/1000) + 's ago)';
+            statusEl.className = 'status ' + (age < 5000 ? 'live' : 'stale');
+        }
+
+        async function fetchData() {
+            try {
+                const r = await fetch(dataUrl);
+                if (r.ok) {
+                    const data = await r.json();
+                    if (data.map && data.map !== lastData?.map) {
+                        loadMapImage(data.map);
+                    }
+                    lastData = data;
+                    lastFetch = Date.now();
+                }
+            } catch (e) {}
+            draw();
+        }
+
+        window.addEventListener('resize', resize);
+        initConfigFromUrl();
+        bindConfigInputs();
+        resize();
+        fetchData();
+        setInterval(fetchData, 500);
+        setInterval(() => {
+            if (bombCountdownStart != null) draw();
+        }, 100);
+    </script>
+</body>
+</html>
